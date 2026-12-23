@@ -21,7 +21,7 @@ use bytes::Bytes;
 use futures::{Future, SinkExt, Stream as _, StreamExt, ready};
 use log::{debug, trace, warn};
 use pin_project::pin_project;
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use url::Url;
 
@@ -1514,7 +1514,7 @@ impl RtspConnection {
         let host =
             RtspConnection::validate_url(url).map_err(|e| wrap!(ErrorInt::InvalidArgument(e)))?;
         let port = url.port().unwrap_or(554);
-        let mut inner = crate::tokio::Connection::connect(
+        let inner = crate::tokio::Connection::connect(
             host,
             port,
             options.get_max_message_size(),
@@ -1522,13 +1522,25 @@ impl RtspConnection {
         )
         .await
         .map_err(|e| wrap!(ErrorInt::ConnectError(e)))?;
+        Ok(Self::new(inner, options))
+    }
+
+    /// Uses `stream`, which the caller connected, for `url`.
+    fn from_stream(stream: TcpStream, url: &Url, options: &SessionOptions) -> Result<Self, Error> {
+        RtspConnection::validate_url(url).map_err(|e| wrap!(ErrorInt::InvalidArgument(e)))?;
+        let inner = crate::tokio::Connection::from_stream(stream, options.get_max_message_size())
+            .map_err(|e| wrap!(ErrorInt::ConnectError(e)))?;
+        Ok(Self::new(inner, options))
+    }
+
+    fn new(mut inner: crate::tokio::Connection, options: &SessionOptions) -> Self {
         options.limit(&mut inner);
-        Ok(Self {
+        Self {
             inner,
             channels: ChannelMappings::default(),
             next_cseq: 1,
             seen_unassigned: false,
-        })
+        }
     }
 
     fn validate_url(url: &Url) -> Result<url::Host<&str>, String> {
@@ -1812,6 +1824,22 @@ impl Session<Described> {
     /// Expects to be called from a tokio runtime.
     pub async fn describe(url: Url, options: SessionOptions) -> Result<Self, Error> {
         let conn = RtspConnection::connect(&url, &options).await?;
+        Self::describe_with_conn(conn, options, url).await
+    }
+
+    /// As [`Session::describe`], but over `stream`, which the caller connected.
+    ///
+    /// This lets the caller choose how the URL's host is resolved and which of
+    /// its addresses is used. The URL is sent as is; its host is not looked up,
+    /// except to open another connection to tear down the session: see
+    /// [`SessionOptions::teardown_once`]. [`SessionOptions::bind`] has no effect
+    /// on `stream`.
+    pub async fn describe_on(
+        stream: TcpStream,
+        url: Url,
+        options: SessionOptions,
+    ) -> Result<Self, Error> {
+        let conn = RtspConnection::from_stream(stream, &url, &options)?;
         Self::describe_with_conn(conn, options, url).await
     }
 
@@ -4827,6 +4855,69 @@ mod tests {
             serve,
         );
         session.expect("DESCRIBE should finish rather than buffer forever")
+    }
+
+    /// `describe_on` uses the connection it's given, whatever the URL's host,
+    /// which it sends as is; options hold for it as for `describe`.
+    #[tokio::test]
+    async fn describe_on() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        init_logging();
+        let (mut head, body) = response(include_bytes!("testdata/reolink_describe.txt"));
+        head.headers.insert(
+            msg::HeaderName::CSEQ,
+            msg::HeaderValue::try_from("1").unwrap(),
+        );
+        let mut resp = Vec::new();
+        OwnedMessage::Response { head, body }
+            .write(&mut resp)
+            .unwrap();
+        for (limit, fits) in [(resp.len(), true), (resp.len() - 1, false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serve = async {
+                let (mut server, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    assert_ne!(server.read_buf(&mut req).await.unwrap(), 0);
+                }
+                server.write_all(&resp).await.unwrap();
+                (String::from_utf8(req).unwrap(), server)
+            };
+            let describe = async {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                // A name reserved to never resolve (RFC 6761).
+                let url = Url::parse("rtsp://camera.invalid/main").unwrap();
+                let options = SessionOptions::default().max_message_size(limit);
+                Session::describe_on(stream, url, options).await
+            };
+            let (session, (req, _server)) = tokio::join!(describe, serve);
+            assert!(
+                req.starts_with("DESCRIBE rtsp://camera.invalid/main RTSP/1.0\r\n"),
+                "{req}"
+            );
+            if fits {
+                assert_eq!(session.unwrap().streams().len(), 2);
+            } else {
+                assert_too_large(session);
+            }
+        }
+    }
+
+    /// `describe_on` refuses the URLs `describe` does.
+    #[tokio::test]
+    async fn describe_on_validates_url() {
+        init_logging();
+        for url in ["rtsp://user:pass@camera.invalid/", "http://camera.invalid/"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let url = Url::parse(url).unwrap();
+            let r = Session::describe_on(stream, url, SessionOptions::default()).await;
+            let e = r.map(|_| ()).unwrap_err();
+            assert!(matches!(*e.0, ErrorInt::InvalidArgument(_)), "{e}");
+        }
     }
 
     fn assert_too_large(r: Result<Session<Described>, Error>) {
