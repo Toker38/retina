@@ -157,6 +157,10 @@ fn incomplete() -> FeedError {
     FeedError::Incomplete(Incomplete::default())
 }
 
+/// Longest run of unframed RTCP which is skipped; see
+/// [`Parser::set_skip_unframed_rtcp`].
+const MAX_UNFRAMED_RTCP: usize = 1500;
+
 /// Builder for [`Parser`]. Obtain via [`Parser::builder`].
 pub struct ParserBuilder {
     max_message_size: usize,
@@ -179,6 +183,8 @@ impl ParserBuilder {
     pub fn build(self) -> Parser {
         Parser {
             max_message_size: self.max_message_size,
+            skip_unframed_rtcp: false,
+            unframed_rtcp_skipped: 0,
             state: ParserState::default(),
             stream_pos: 0,
             msg_start_pos: 0,
@@ -188,6 +194,9 @@ impl ParserBuilder {
 
 pub struct Parser {
     max_message_size: usize,
+    skip_unframed_rtcp: bool,
+    /// See [`Parser::unframed_rtcp_skipped`].
+    unframed_rtcp_skipped: u64,
     state: ParserState,
     /// Cumulative bytes consumed from the stream across all `feed` calls.
     stream_pos: u64,
@@ -227,6 +236,17 @@ impl Parser {
         ParserBuilder {
             max_message_size: usize::MAX,
         }
+    }
+
+    /// Skips RTCP packets found between messages without the interleaved data
+    /// header they should have, from now on.
+    pub fn set_skip_unframed_rtcp(&mut self) {
+        self.skip_unframed_rtcp = true;
+    }
+
+    /// Number of RTCP packets skipped as they weren't in a message.
+    pub fn unframed_rtcp_skipped(&self) -> u64 {
+        self.unframed_rtcp_skipped
     }
 
     pub fn stream_pos(&self) -> u64 {
@@ -301,6 +321,13 @@ impl Parser {
                         input.advance(2);
                     }
                     self.msg_start_pos = start_pos + (initial_len - input.len()) as u64;
+                    if self.skip_unframed_rtcp
+                        && let Some((len, packets)) = unframed_rtcp(input)?
+                    {
+                        input.advance(len);
+                        self.unframed_rtcp_skipped += packets;
+                        continue;
+                    }
                     let checkpoint = *input;
                     let before = input.len();
                     // An interleaved frame written into the first line of a
@@ -353,6 +380,9 @@ impl Parser {
                     }
                 }
                 ParserState::FirstLine { mut pending } => {
+                    if pending.len() > self.max_message_size {
+                        return Err(too_large(pending.len() as u64, self.max_message_size));
+                    }
                     match embedded_frame(input) {
                         Ok(Some((text_len, channel_id, body_len))) => {
                             pending.extend_from_slice(&input.next_slice(text_len).to_cow());
@@ -525,6 +555,51 @@ fn parse_head<'i, I: Input<'i>>(input: &mut I) -> Result<Option<Message>, FeedEr
                 Err(incomplete())
             } else {
                 Ok(Some(Message::Request(parse_request_line(input)?)))
+            }
+        }
+    }
+}
+
+/// Returns the length of the RTCP packets at the front of `input` and how many
+/// there are, if they're followed by an interleaved data message or a response.
+///
+/// No message starts with a byte whose top two bits are 10, RTCP's version, so
+/// anything else is left alone at a glance. Returns `Incomplete` until there's
+/// enough to tell, which is bounded by [`MAX_UNFRAMED_RTCP`].
+fn unframed_rtcp<'i, I: Input<'i>>(input: &I) -> Result<Option<(usize, u64)>, FeedError> {
+    let mut pos = 0;
+    let mut packets = 0;
+    loop {
+        let mut rest = *input;
+        rest.advance(pos.min(input.len()));
+        match rest.peek_byte() {
+            None if packets == 0 => return Ok(None), // idle
+            None => return Err(incomplete()),
+            // Packet types 200 through 204 are those of RFC 3550 section 12.1.
+            Some(b) if b >> 6 == 2 => {
+                if rest.len() > 1 && !matches!(rest.byte_at(1), 200..=204) {
+                    return Ok(None);
+                }
+                if rest.len() < 4 {
+                    return Err(incomplete());
+                }
+                let words = u16::from_be_bytes([rest.byte_at(2), rest.byte_at(3)]);
+                pos += 4 * (usize::from(words) + 1);
+                packets += 1;
+                if pos > MAX_UNFRAMED_RTCP {
+                    return Ok(None);
+                }
+            }
+            _ if packets == 0 => return Ok(None),
+            Some(b'$') => return Ok(Some((pos, packets))),
+            _ => {
+                let head = b"RTSP/";
+                let n = rest.len().min(head.len());
+                return match rest.starts_with_lit(&head[..n]) {
+                    true if n == head.len() => Ok(Some((pos, packets))),
+                    true => Err(incomplete()),
+                    false => Ok(None),
+                };
             }
         }
     }
@@ -1152,6 +1227,159 @@ pub(crate) mod tests {
         }
     }
 
+    /// The sender report and source description a Hikvision DS-2CD1023G0-IUF
+    /// (V5.7.20) sends without an interleaved data header.
+    const UNFRAMED_RTCP: &[u8] = b"\x80\xc8\x00\x06\x34\xd4\xda\x69\xee\xd5\xf6\x93\
+        \x0f\x9c\x95\x50\x3e\x49\xee\x66\x00\x00\x00\x4a\x00\x00\xff\x70\
+        \x81\xca\x00\x0a\x34\xd4\xda\x69\x01\x0ertcp-AC0000000\x02\x0ertcp-AC0000000\0\0\0\0";
+
+    fn skipping() -> Parser {
+        let mut parser = Parser::default();
+        parser.set_skip_unframed_rtcp();
+        parser
+    }
+
+    /// Unframed RTCP is skipped before either kind of message a server sends,
+    /// wherever its bytes are split.
+    #[test]
+    fn unframed_rtcp_at_every_split() {
+        let mut data = rtp_frame(20, b"\x02\x01");
+        data.extend_from_slice(UNFRAMED_RTCP);
+        data.extend(rtp_frame(30, b"\x02\x01"));
+        data.extend_from_slice(UNFRAMED_RTCP);
+        data.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 7\r\nPublic: OPTIONS\r\n\r\n");
+        let expected = ["data 0 20", "data 0 30", "response 7 OPTIONS"];
+        for split in 0..=data.len() {
+            let (first, second) = data.split_at(split);
+
+            // Discontiguous ring-buffer view, all at once.
+            let mut parser = skipping();
+            let mut input = Split::new(first, second);
+            assert_eq!(messages(&mut parser, &mut input), expected, "split {split}");
+            assert_eq!(parser.unframed_rtcp_skipped(), 4);
+            assert_eq!(parser.stream_pos(), data.len() as u64);
+
+            // The first part, then the rest after what was consumed.
+            let mut parser = skipping();
+            let mut p1 = Split::new(first, &[]);
+            let mut seen = messages(&mut parser, &mut p1);
+            let consumed = first.len() - p1.len();
+            let mut p2 = Split::new(&first[consumed..], second);
+            seen.extend(messages(&mut parser, &mut p2));
+            assert_eq!(seen, expected, "split {split}");
+            assert_eq!(parser.unframed_rtcp_skipped(), 4);
+        }
+    }
+
+    /// Anything else between messages is handled as without the option.
+    #[test]
+    fn unframed_rtcp_strict() {
+        let next = rtp_frame(20, b"\x02\x01");
+        let with = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut data = UNFRAMED_RTCP.to_vec();
+            change(&mut data);
+            data.extend_from_slice(&next);
+            data
+        };
+        let invalid = |mut parser: Parser, data: &[u8]| {
+            let mut input = Split::new(data, &[]);
+            let r = parser.feed(&mut input);
+            assert!(matches!(r, Err(FeedError::Invalid(_))), "{r:?}");
+            assert_eq!(parser.unframed_rtcp_skipped(), 0);
+        };
+        let unchanged = with(&|_| {});
+        assert!(skipping().feed(&mut Split::new(&unchanged, &[])).is_ok());
+
+        invalid(Parser::default(), &unchanged); // off by default
+        invalid(skipping(), &with(&|d| d[0] = 0xc0)); // version 3
+        invalid(skipping(), &with(&|d| d[1] = 199)); // packet types
+        invalid(skipping(), &with(&|d| d[29] = 205));
+        invalid(skipping(), &with(&|d| d.push(0))); // junk after it
+        invalid(skipping(), &with(&|d| d.extend_from_slice(b"RTP")));
+        invalid(skipping(), &with(&|d| d.extend_from_slice(b"\r\n")));
+
+        // Without the option, the parser may read some junk as a first line cut by a frame.
+        let as_without = |data: &[u8]| {
+            let mut parsers = [Parser::default(), skipping()];
+            let [strict, r] = parsers.each_mut().map(|p| {
+                let mut input = Split::new(data, &[]);
+                format!("{:?}", p.feed(&mut input))
+            });
+            assert_eq!(r, strict);
+            assert_eq!(parsers[1].unframed_rtcp_skipped(), 0);
+        };
+        // A length which ends too early or runs into the next message.
+        as_without(&with(&|d| d[31] = 9));
+        as_without(&with(&|d| d[31] = 11));
+
+        // Up to 1,500 bytes, however many packets that is.
+        let rtcp = |words: u16| [&[0x80, 200][..], &words.to_be_bytes()].concat();
+        let long = |len: usize| {
+            let mut data = rtcp((len / 4 - 1) as u16);
+            data.resize(len, 0);
+            data.extend_from_slice(&next);
+            data
+        };
+        assert!(skipping().feed(&mut Split::new(&long(1500), &[])).is_ok());
+        as_without(&long(1504));
+        // Without waiting for the rest of it.
+        invalid(skipping(), &rtcp(375));
+        invalid(skipping(), &rtcp(u16::MAX));
+    }
+
+    /// Whatever arrives, the parser consumes it, fails, or waits for a bounded
+    /// number of bytes.
+    #[test]
+    fn unframed_rtcp_always_progresses() {
+        use rand::{Rng as _, SeedableRng as _};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let (mut skipped, mut failed) = (0, 0);
+        for _ in 0..20_000 {
+            // Packets which are mostly plausible, then a message or junk.
+            let mut data = Vec::new();
+            for _ in 0..rng.gen_range(1..6) {
+                match rng.gen_range(0..10) {
+                    0 => data.extend((0..rng.gen_range(0..40)).map(|_| rng.r#gen::<u8>())),
+                    1..=3 => data.extend(rtp_frame(rng.gen_range(12..60), b"\x02")),
+                    _ => {
+                        let words = rng.gen_range(0..12_u16);
+                        data.extend([rng.gen_range(0x80..0xc0), rng.gen_range(200..=204)]);
+                        data.extend(words.to_be_bytes());
+                        data.extend((0..words * 4).map(|_| rng.r#gen::<u8>()));
+                    }
+                }
+            }
+            let mut parser = Parser::builder().max_message_size(1024).build();
+            parser.set_skip_unframed_rtcp();
+            let (mut start, mut end) = (0, 0);
+            loop {
+                let mut input = Split::new(&data[start..end], &[]);
+                let before = input.len();
+                let r = parser.feed(&mut input);
+                start += before - input.len();
+                assert_eq!(parser.stream_pos(), start as u64);
+                match r {
+                    Ok(Some(_)) => assert!(input.len() < before || before == 0),
+                    Err(FeedError::Invalid(_)) => {
+                        failed += 1;
+                        break;
+                    }
+                    Ok(None) | Err(FeedError::Incomplete(_)) => {
+                        // A frame of junk may claim 64 KiB; otherwise it's bounded by the limits.
+                        assert!(input.len() <= MAX_UNFRAMED_RTCP + 4 || data[start] == b'$');
+                        if end == data.len() {
+                            break;
+                        }
+                        end = data.len().min(end + rng.gen_range(1..30));
+                    }
+                }
+            }
+            skipped += parser.unframed_rtcp_skipped();
+        }
+        assert!(skipped > 1_000, "{skipped}");
+        assert!(failed > 1_000, "{failed}");
+    }
+
     #[test]
     fn clean_eof() {
         let mut input = Split::new(&[], &[]);
@@ -1238,6 +1466,35 @@ pub(crate) mod tests {
         data.resize(2048, b'a');
         let inv = expect_too_large(&data);
         assert_eq!(inv.pos, 17, "should point at the unfinished header line");
+    }
+
+    /// A first line which never ends is limited even if interleaved frames
+    /// keep cutting it.
+    #[test]
+    fn max_message_size_status_line_around_frames() {
+        let mut parser = Parser::builder().max_message_size(1024).build();
+        let mut buf = b"RTSP/1.0 200 ".to_vec();
+        // Each read ends in the middle of a frame.
+        let read = [&[b'a'; 100][..], &rtp_frame(20, b"")[..10]].concat();
+        buf.extend_from_slice(&read);
+        let e = (0..100)
+            .find_map(|_| {
+                let mut input = Split::new(&buf, &[]);
+                let r = loop {
+                    match parser.feed(&mut input) {
+                        Ok(Some((Message::Data(_), _))) => {}
+                        Ok(o) => panic!("expected to fail, got {o:?}"),
+                        Err(e) => break e,
+                    }
+                };
+                let consumed = buf.len() - input.len();
+                buf.drain(..consumed);
+                buf.extend_from_slice(&rtp_frame(20, b"")[10..]);
+                buf.extend_from_slice(&read);
+                matches!(r, FeedError::Invalid(_)).then_some(r)
+            })
+            .expect("should fail rather than buffer forever");
+        assert!(e.to_string().contains("exceeds max_message_size"), "{e}");
     }
 
     #[test]

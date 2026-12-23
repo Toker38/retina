@@ -489,6 +489,11 @@ pub struct SessionOptions {
     unassigned_channel_data: UnassignedChannelDataPolicy,
     session_id: SessionIdPolicy,
     max_message_size: Option<usize>,
+    teardown_once: Option<std::time::Duration>,
+    max_frame_buffer: Option<usize>,
+    max_frame_parts: Option<usize>,
+    max_reads_per_poll: Option<std::num::NonZeroU32>,
+    skip_unframed_rtcp: bool,
     receiver_reports: ReceiverReportPolicy,
     bind_addr: Option<std::net::IpAddr>,
     backchannel: bool,
@@ -754,6 +759,68 @@ impl SessionOptions {
         self
     }
 
+    /// Limits teardown to a single `TEARDOWN` on the existing connection,
+    /// waiting up to `timeout` for its response.
+    ///
+    /// The connection is then closed, and no other is ever opened to tear down
+    /// the session, whatever the transport and whatever `tool` the server
+    /// claims to be. Has no effect with [`TeardownPolicy::Never`].
+    ///
+    /// By default, this is up to the [`TeardownPolicy`].
+    pub fn teardown_once(mut self, timeout: std::time::Duration) -> Self {
+        self.teardown_once = Some(timeout);
+        self
+    }
+
+    /// Limits the bytes buffered from the RTSP connection while a frame is
+    /// being assembled, counting everything received since it began.
+    ///
+    /// The session fails with an error for which
+    /// [`Error::is_frame_too_large`] is true rather than reading more. The
+    /// buffer's allocation is a power of two, so may be up to twice this.
+    /// Doesn't apply to UDP. There's no limit by default.
+    pub fn max_frame_buffer(mut self, bytes: usize) -> Self {
+        self.max_frame_buffer = Some(bytes);
+        self
+    }
+
+    /// Limits the parts (NALs, plus the packets or pieces of packets they're
+    /// spread over) of an H.264 or H.265 frame being assembled.
+    ///
+    /// Each takes some memory however small it is. A frame with more fails the
+    /// session with an error for which [`Error::is_frame_too_large`] is true.
+    /// It's checked after each packet. There's no limit by default.
+    pub fn max_frame_parts(mut self, parts: usize) -> Self {
+        self.max_frame_parts = Some(parts);
+        self
+    }
+
+    /// Limits how many times in a row the RTSP connection is read before
+    /// letting other tasks run.
+    ///
+    /// After that many the session wakes its task and returns
+    /// `Poll::Pending`. This is useful when one thread serves many sessions
+    /// and a server may send faster than it can be processed. By default,
+    /// only tokio's cooperative scheduling limits this.
+    pub fn max_reads_per_poll(mut self, reads: std::num::NonZeroU32) -> Self {
+        self.max_reads_per_poll = Some(reads);
+        self
+    }
+
+    /// Skips RTCP packets which the server sends on the RTSP connection
+    /// without the interleaved data header they should have.
+    ///
+    /// Some Hikvision cameras do this with their sender reports. By default,
+    /// as with anything else which isn't an RTSP message, the session fails
+    /// with a framing error. When true, one or more whole RTCP packets (types
+    /// 200 through 204, up to 1,500 bytes) between messages are dropped if an
+    /// interleaved data message or a response follows. See
+    /// [`Demuxed::unframed_rtcp_skipped`].
+    pub fn skip_unframed_rtcp(mut self, skip: bool) -> Self {
+        self.skip_unframed_rtcp = skip;
+        self
+    }
+
     /// Sets the policy for sending RTCP receiver reports.
     ///
     /// See [`ReceiverReportPolicy`].
@@ -764,6 +831,17 @@ impl SessionOptions {
 
     fn get_max_message_size(&self) -> usize {
         self.max_message_size.unwrap_or(usize::MAX)
+    }
+
+    /// Applies the limits which concern `conn` to it.
+    fn limit(&self, conn: &mut crate::tokio::Connection) {
+        conn.set_limits(
+            self.max_frame_buffer.unwrap_or(usize::MAX),
+            self.max_reads_per_poll.map_or(u32::MAX, |n| n.get()),
+        );
+        if self.skip_unframed_rtcp {
+            conn.skip_unframed_rtcp();
+        }
     }
 
     /// Requests an ONVIF backchannel: media sent from the client to the server,
@@ -1114,6 +1192,15 @@ impl Stream {
         self.depacketizer.as_ref().ok().and_then(|d| d.parameters())
     }
 
+    /// Returns true if some but not all of a frame has been received.
+    ///
+    /// Only known for H.264 and H.265 when using [`Demuxed`]; otherwise false.
+    pub fn has_partial_frame(&self) -> bool {
+        self.depacketizer
+            .as_ref()
+            .is_ok_and(|d| d.partial_frame_parts().is_some())
+    }
+
     /// Returns a context for this stream, if it has been set up.
     pub fn ctx(&self) -> Option<&StreamContext> {
         match &self.state {
@@ -1410,7 +1497,7 @@ impl RtspConnection {
         let host =
             RtspConnection::validate_url(url).map_err(|e| wrap!(ErrorInt::InvalidArgument(e)))?;
         let port = url.port().unwrap_or(554);
-        let inner = crate::tokio::Connection::connect(
+        let mut inner = crate::tokio::Connection::connect(
             host,
             port,
             options.get_max_message_size(),
@@ -1418,6 +1505,7 @@ impl RtspConnection {
         )
         .await
         .map_err(|e| wrap!(ErrorInt::ConnectError(e)))?;
+        options.limit(&mut inner);
         Ok(Self {
             inner,
             channels: ChannelMappings::default(),
@@ -3205,6 +3293,8 @@ impl PinnedDrop for SessionInner {
 
         let has_tcp = (*this.flags & (SessionFlag::TcpStreams as u8)) != 0;
         let just_try_once = match this.options.teardown {
+            TeardownPolicy::Never => return,
+            _ if this.options.teardown_once.is_some() => true,
             TeardownPolicy::Auto if has_tcp => {
                 // If the server is known to have the live555 bug, try really hard to send a
                 // TEARDOWN before considering the session cleaned up. Otherwise, try once on
@@ -3218,7 +3308,6 @@ impl PinnedDrop for SessionInner {
                     .unwrap_or(false)
             }
             TeardownPolicy::Auto | TeardownPolicy::Always => false,
-            TeardownPolicy::Never => return,
         };
 
         let session = match this.session.take() {
@@ -3500,6 +3589,13 @@ impl Demuxed {
     pub fn streams(&self) -> &[Stream] {
         self.session.streams()
     }
+
+    /// Returns how many RTCP packets were dropped so far due to
+    /// [`SessionOptions::skip_unframed_rtcp`].
+    pub fn unframed_rtcp_skipped(&self) -> u64 {
+        let conn = self.session.0.conn.as_ref();
+        conn.map_or(0, |c| c.inner.unframed_rtcp_skipped())
+    }
 }
 
 /// Sends RTP packets on [`StreamDirection::Sending`] streams (ONVIF backchannel)
@@ -3588,6 +3684,21 @@ impl futures::Stream for Demuxed {
                                         description,
                                     })
                                 })?;
+                            if let Some(max) = inner.options.max_frame_parts
+                                && let Ok(d) = &stream.depacketizer
+                                && let Some(parts) = d.partial_frame_parts()
+                                && parts > max
+                            {
+                                let conn_ctx = *inner.conn.as_ref().unwrap().inner.ctx();
+                                self.state = DemuxedState::Fused;
+                                return Poll::Ready(Some(Err(wrap!(ErrorInt::FrameTooLarge {
+                                    conn_ctx,
+                                    description: format!(
+                                        "{parts} parts in an unfinished frame; \
+                                         max_frame_parts is {max}"
+                                    ),
+                                }))));
+                            }
                             stream_id
                         }
                         Some(Ok(ValidatedItem::Rtcp(pkt))) => {
@@ -3872,6 +3983,111 @@ mod tests {
             .await
             .unwrap();
         req
+    }
+
+    /// Starts playing the H.264 stream of a server which claims to be an
+    /// ancient version of live555, with `options`.
+    async fn play_h264(options: SessionOptions) -> (Demuxed, crate::tokio::Connection) {
+        let (mut conn, mut server) = connect_to_mock().await;
+        options.limit(&mut conn.inner);
+        let url = Url::parse("rtsp://192.168.5.206:554/h264Preview_01_main").unwrap();
+        let (session, _) = tokio::join!(
+            Session::describe_with_conn(conn, options, url),
+            req_response(
+                &mut server,
+                msg::Method::DESCRIBE,
+                response(include_bytes!("testdata/reolink_describe.txt"))
+            ),
+        );
+        let mut session = session.unwrap();
+        let (r, _) = tokio::join!(
+            session.setup(0, SetupOptions::default()),
+            req_response(
+                &mut server,
+                msg::Method::SETUP,
+                response(include_bytes!("testdata/reolink_setup.txt"))
+            ),
+        );
+        r.unwrap();
+        let (session, _) = tokio::join!(
+            session.play(PlayOptions::default()),
+            req_response(
+                &mut server,
+                msg::Method::PLAY,
+                response(include_bytes!("testdata/reolink_play.txt"))
+            ),
+        );
+        (session.unwrap().demuxed().unwrap(), server)
+    }
+
+    /// Sends packets of a single H.264 frame, each with the given `payload`,
+    /// until the client hangs up.
+    async fn send_endless_frame(server: &mut crate::tokio::Connection, payload: &[u8]) {
+        let mut seq = 0x41d4_u16;
+        loop {
+            let mut body = b"\x80\x60\0\0\0\0\0\0\xdc\xc4\xa0\xd8".to_vec();
+            body[2..4].copy_from_slice(&seq.to_be_bytes());
+            body.extend_from_slice(payload);
+            let data = OwnedMessage::Data {
+                channel_id: 0,
+                body: body.into(),
+            };
+            if server.send(data).await.is_err() {
+                return;
+            }
+            seq = seq.wrapping_add(1);
+        }
+    }
+
+    /// Tests that a frame which never ends fails the session at `options`'
+    /// limit rather than being buffered forever.
+    async fn assert_frame_too_large(options: SessionOptions, payload: &[u8]) {
+        init_logging();
+        let (mut session, mut server) = play_h264(options).await;
+        assert!(!session.streams()[0].has_partial_frame());
+        let e = tokio::select! {
+            item = session.next() => item.unwrap().unwrap_err(),
+            _ = send_endless_frame(&mut server, payload) => unreachable!(),
+        };
+        assert!(e.is_frame_too_large(), "{e}");
+        assert!(session.streams()[0].has_partial_frame());
+    }
+
+    #[tokio::test]
+    async fn max_frame_buffer() {
+        let options = SessionOptions::default().max_frame_buffer(256 << 10);
+        // IDR slices, none in a packet marked as the frame's last.
+        assert_frame_too_large(options, &[0x65; 1000]).await;
+    }
+
+    #[tokio::test]
+    async fn max_frame_parts() {
+        let options = SessionOptions::default().max_frame_parts(1000);
+        // STAP-A of single-byte IDR slices.
+        assert_frame_too_large(options, b"\x78\x00\x01\x65\x00\x01\x65").await;
+    }
+
+    /// Tests that `teardown_once` closes the connection on time and opens no
+    /// other, even if the server claims to be a buggy live555 and keeps
+    /// sending data rather than responding.
+    #[tokio::test]
+    async fn teardown_once() {
+        init_logging();
+        let group = Arc::new(SessionGroup::default());
+        let options = SessionOptions::default()
+            .session_group(group.clone())
+            .teardown_once(std::time::Duration::from_millis(100));
+        let (session, mut server) = play_h264(options).await;
+        assert!(session.tool().unwrap().has_live555_tcp_bug());
+        drop(session);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // This ends when the client hangs up.
+            send_endless_frame(&mut server, b"\x65").await;
+            group.await_teardown().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(group.stale_sessions().num_sessions, 0);
     }
 
     /// Tests the happy path from initialization to teardown (first attempt succeeds).

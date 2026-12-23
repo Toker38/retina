@@ -121,6 +121,13 @@ pub(crate) struct Connection {
     parser: crate::rtsp::parse::Parser,
     read_buf: MarkBuf,
 
+    /// See [`Connection::set_limits`].
+    max_retained: usize,
+    max_reads: u32,
+
+    /// Reads made since `poll_next` last returned `Poll::Pending`.
+    reads: u32,
+
     /// Write buffer for outgoing messages, appended to by `start_send` and
     /// [`Connection::queue_data`] and drained by `poll_flush`.
     ///
@@ -252,11 +259,32 @@ impl Connection {
                 .max_message_size(max_message_size)
                 .build(),
             read_buf: MarkBuf::new(DEFAULT_READ_CAPACITY),
+            max_retained: usize::MAX,
+            max_reads: u32::MAX,
+            reads: 0,
             write_buf: BytesMut::new(),
             written: 0,
             write_failed: None,
             write_waiters: Vec::new(),
         }
+    }
+
+    /// Limits what the peer can make this connection hold and do.
+    ///
+    /// Reading fails once `max_retained` bytes are buffered without being
+    /// released, and yields to other tasks after `max_reads` reads in a row.
+    pub(crate) fn set_limits(&mut self, max_retained: usize, max_reads: u32) {
+        self.max_retained = max_retained;
+        self.max_reads = max_reads;
+    }
+
+    /// See [`crate::rtsp::parse::Parser::set_skip_unframed_rtcp`].
+    pub(crate) fn skip_unframed_rtcp(&mut self) {
+        self.parser.set_skip_unframed_rtcp();
+    }
+
+    pub(crate) fn unframed_rtcp_skipped(&self) -> u64 {
+        self.parser.unframed_rtcp_skipped()
     }
 
     pub(crate) fn ctx(&self) -> &ConnectionContext {
@@ -509,6 +537,24 @@ impl Stream for Connection {
                 }
             }
 
+            if this.reads >= this.max_reads {
+                // There may be more. Let other tasks run before looking.
+                this.reads = 0;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let retained = this.read_buf.retained_len();
+            if retained >= this.max_retained {
+                return Poll::Ready(Some(Err(wrap!(ErrorInt::FrameTooLarge {
+                    conn_ctx: this.ctx,
+                    description: format!(
+                        "{retained} bytes buffered for an unfinished frame or message; \
+                         max_frame_buffer is {}",
+                        this.max_retained
+                    ),
+                }))));
+            }
+
             // Need more data. Read from the stream into the ring buffer
             // using vectored I/O to fill both halves of the ring.
             let (first, second) = this.read_buf.spare_capacity(4096);
@@ -517,7 +563,10 @@ impl Stream for Connection {
                 std::io::IoSliceMut::new(second),
             ];
             match this.stream.poll_read_vectored(cx, &mut bufs) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    this.reads = 0;
+                    return Poll::Pending;
+                }
                 Poll::Ready(Ok(0)) => {
                     // EOF. Try decode with eof=true.
                     return match try_decode(&mut this.parser, &mut this.read_buf, true) {
@@ -533,6 +582,7 @@ impl Stream for Connection {
                 }
                 Poll::Ready(Ok(n)) => {
                     this.read_buf.advance_end(n);
+                    this.reads = this.reads.saturating_add(1);
                     // Loop to try decoding again.
                 }
                 Poll::Ready(Err(error)) => {
@@ -998,6 +1048,44 @@ mod tests {
     }
 
     /// A message truncated by EOF reports its own start, not where the final read began.
+    /// Tests that `poll_next` yields after `max_reads` reads, having arranged
+    /// to be polled again.
+    #[tokio::test]
+    async fn max_reads() {
+        use futures::StreamExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt as _;
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 554));
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut conn = Connection::from_duplex(client, addr, addr, usize::MAX);
+        conn.set_limits(usize::MAX, 1);
+        let wakes = std::sync::Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = wakes.clone().into();
+        let mut cx = Context::from_waker(&waker);
+
+        // An unfinished message. The first poll doesn't look for the rest.
+        server.write_all(b"$\x00\x00").await.unwrap();
+        assert!(conn.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+
+        // The second does, finds nothing, and waits.
+        assert!(conn.poll_next_unpin(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+
+        server.write_all(b"\x01x").await.unwrap();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+        assert!(matches!(
+            conn.poll_next_unpin(&mut cx),
+            Poll::Ready(Some(Ok(_)))
+        ));
+    }
+
     #[test]
     fn truncated_message_pos_is_its_start() {
         let mut read_buf = MarkBuf::new(256);

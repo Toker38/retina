@@ -104,7 +104,8 @@ pub(super) async fn teardown_loop_forever(
         body: Bytes::new(),
     };
 
-    let attempt_deadline = tokio::time::sleep(EXISTING_CONN_TIMEOUT);
+    let attempt_deadline =
+        tokio::time::sleep(options.teardown_once.unwrap_or(EXISTING_CONN_TIMEOUT));
     tokio::pin!(attempt_deadline);
     if let Some(conn) = conn.take() {
         // Attempt first on existing connection. Besides being the most
@@ -141,7 +142,11 @@ pub(super) async fn teardown_loop_forever(
                     },
                 }
             },
-            _ = &mut attempt_deadline => log::debug!("TEARDOWN {} on existing conn timed out", session_id),
+            // `unconstrained`: a server which keeps sending makes the attempt use up the task's
+            // coop budget, without which the deadline would never be seen to have passed.
+            _ = tokio::task::unconstrained(&mut attempt_deadline) => {
+                log::debug!("TEARDOWN {} on existing conn timed out", session_id)
+            },
         }
     };
 

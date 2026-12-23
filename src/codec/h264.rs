@@ -359,6 +359,12 @@ impl Depacketizer {
         self.mark = None;
     }
 
+    /// See [`super::Depacketizer::partial_frame_parts`].
+    pub(super) fn partial_frame_parts(&self) -> Option<usize> {
+        matches!(self.input_state, DepacketizerInputState::PreMark(_))
+            .then(|| self.pieces.len() + self.nals.len())
+    }
+
     pub(super) fn parameters(&self) -> Option<super::ParametersRef<'_>> {
         self.parameters
             .as_ref()

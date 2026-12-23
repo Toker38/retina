@@ -444,6 +444,13 @@ impl MarkBuf {
         self.unparsed = new_unparsed;
     }
 
+    /// Number of bytes which can't be reclaimed: everything from the oldest
+    /// mark (or unparsed position) on.
+    pub fn retained_len(&mut self) -> usize {
+        self.reclaim();
+        self.ring.len()
+    }
+
     /// Returns the free space as up to two mutable slices.
     ///
     /// Ensures at least `reserve` bytes of free space (reclaiming behind

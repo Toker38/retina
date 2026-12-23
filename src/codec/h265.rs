@@ -191,6 +191,12 @@ impl Depacketizer {
         self.mark = None;
     }
 
+    /// See [`super::Depacketizer::partial_frame_parts`].
+    pub(super) fn partial_frame_parts(&self) -> Option<usize> {
+        matches!(self.input_state, DepacketizerInputState::PreMark(_))
+            .then(|| self.pieces.len() + self.nals.len())
+    }
+
     pub(super) fn parameters(&self) -> Option<super::ParametersRef<'_>> {
         self.parameters
             .as_ref()
@@ -1509,6 +1515,37 @@ mod tests {
         assert_eq_hex!(frame.data(), b"\x00\x00\x00\x12\x28\x01fu start, fu end");
         assert!(d.seen_inconsistent_fu_nal_hdr);
     }
+
+    /// Tests that the parts of an unfinished access unit are counted.
+    #[test]
+    fn partial_frame_parts() {
+        init_logging();
+        let mut buf = MarkBuf::new(65536);
+        let mut d = super::Depacketizer::new(90_000, None).unwrap();
+        let meta = |sequence_number, mark| crate::rtp::PacketMeta {
+            ctx: PacketContext::dummy(),
+            stream_id: 0,
+            timestamp: crate::Timestamp {
+                timestamp: 0,
+                clock_rate: NonZeroU32::new(90_000).unwrap(),
+                start: 0,
+            },
+            ssrc: 0,
+            sequence_number,
+            loss: 0,
+            mark,
+        };
+        assert_eq!(d.partial_frame_parts(), None);
+        // An aggregation packet of two TRAIL_R NALs, each with its body's range.
+        let ap = b"\x60\x01\x00\x03\x02\x01a\x00\x03\x02\x01b";
+        push_via_buf(&mut d, meta(0, false), ap, &mut buf).unwrap();
+        assert_eq!(d.partial_frame_parts(), Some(4));
+        // A TRAIL_R with a body, which ends the access unit.
+        push_via_buf(&mut d, meta(1, true), b"\x02\x01end", &mut buf).unwrap();
+        assert_eq!(d.partial_frame_parts(), None);
+        assert!(matches!(d.pull(), Some(Ok(CodecItem::VideoFrame(_)))));
+    }
+
     /// Tests that a stream joined mid-NAL drops the partial access unit.
     #[test]
     fn join_mid_fu() {

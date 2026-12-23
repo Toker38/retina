@@ -28,6 +28,13 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Returns true if a frame exceeded a limit set via
+    /// [`SessionOptions::max_frame_buffer`](crate::client::SessionOptions::max_frame_buffer) or
+    /// [`SessionOptions::max_frame_parts`](crate::client::SessionOptions::max_frame_parts).
+    pub fn is_frame_too_large(&self) -> bool {
+        matches!(self.0.as_ref(), ErrorInt::FrameTooLarge { .. })
+    }
 }
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
@@ -121,6 +128,13 @@ pub(crate) enum ErrorInt {
         conn_ctx: ConnectionContext,
         #[error(source)]
         source: std::io::Error,
+    },
+
+    /// A frame exceeded a limit chosen by the caller.
+    #[display("Frame too large: {description}\n\nconn: {conn_ctx}")]
+    FrameTooLarge {
+        conn_ctx: ConnectionContext,
+        description: String,
     },
 
     #[display("Failed precondition: {_0}")]

@@ -1001,6 +1001,18 @@ impl Depacketizer {
         }
     }
 
+    /// Returns how many parts the frame being assembled is in: its NALs and
+    /// the byte ranges they're scattered over. `None` if there's no such frame
+    /// or for codecs other than H.264 and H.265.
+    pub(crate) fn partial_frame_parts(&self) -> Option<usize> {
+        match &self.0 {
+            DepacketizerInner::H264(d) => d.partial_frame_parts(),
+            #[cfg(feature = "h265")]
+            DepacketizerInner::H265(d) => d.partial_frame_parts(),
+            _ => None,
+        }
+    }
+
     /// Supplies a new packet to the depacketizer.
     ///
     /// Depacketizers are not required to buffer unbounded numbers of packets. Between any two
