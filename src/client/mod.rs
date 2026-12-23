@@ -495,6 +495,7 @@ pub struct SessionOptions {
     max_reads_per_poll: Option<std::num::NonZeroU32>,
     max_read_size: Option<std::num::NonZeroUsize>,
     skip_unframed_rtcp: bool,
+    drop_refused_creds: bool,
     receiver_reports: ReceiverReportPolicy,
     bind_addr: Option<std::net::IpAddr>,
     backchannel: bool,
@@ -834,6 +835,21 @@ impl SessionOptions {
     /// [`Demuxed::unframed_rtcp_skipped`].
     pub fn skip_unframed_rtcp(mut self, skip: bool) -> Self {
         self.skip_unframed_rtcp = skip;
+        self
+    }
+
+    /// Stops sending the credentials once the server refuses them in a playing
+    /// session.
+    ///
+    /// A keepalive refused with `401 Unauthorized` is retried once with the
+    /// fresh challenge. By default, if that's refused too, every later
+    /// keepalive does the same again. After a password is changed on the
+    /// server, that's a steady stream of failed logins, for which some cameras
+    /// lock the account. When true, once the retry is refused, the session's
+    /// later requests, its `TEARDOWN` included, are sent without credentials.
+    /// The session goes on for as long as the server lets it.
+    pub fn drop_refused_creds(mut self, drop: bool) -> Self {
+        self.drop_refused_creds = drop;
         self
     }
 
@@ -2809,6 +2825,13 @@ impl Session<Playing> {
                     // next keepalive authenticates; otherwise every keepalive fails and only
                     // cameras that also count RTCP receiver reports keep the session alive.
                     if response.status_code == StatusCode::UNAUTHORIZED
+                        && retried
+                        && inner.options.drop_refused_creds
+                    {
+                        // The challenge was fresh, so it's the credentials that are refused.
+                        inner.options.creds = None;
+                        *inner.requested_auth = None;
+                    } else if response.status_code == StatusCode::UNAUTHORIZED
                         && inner.options.creds.is_some()
                         && let Some(h) = response.headers.get("WWW-Authenticate")
                     {
@@ -4396,10 +4419,17 @@ mod tests {
     /// A playing session with credentials whose digest challenge (nonce `nonce-0`) came from
     /// session setup, and whose keepalive is due at once.
     async fn playing_session_with_auth() -> (Session<Playing>, crate::tokio::Connection) {
+        playing_session_with_auth_and(SessionOptions::default()).await
+    }
+
+    /// As [`playing_session_with_auth`], with `opts` beside the credentials.
+    async fn playing_session_with_auth_and(
+        opts: SessionOptions,
+    ) -> (Session<Playing>, crate::tokio::Connection) {
         init_logging();
         let (conn, mut server) = connect_to_mock().await;
         let url = Url::parse("rtsp://192.168.5.206:554/h264Preview_01_main").unwrap();
-        let opts = SessionOptions::default().creds(Some(Credentials {
+        let opts = opts.creds(Some(Credentials {
             username: "admin".to_owned(),
             password: "secret".to_owned(),
         }));
@@ -4481,6 +4511,23 @@ mod tests {
             .unwrap();
     }
 
+    /// Accepts a keepalive.
+    async fn accept_keepalive(server: &mut crate::tokio::Connection, cseq: msg::HeaderValue) {
+        let mut headers = msg::Headers::default();
+        headers.insert(msg::HeaderName::CSEQ, cseq);
+        server
+            .send(OwnedMessage::Response {
+                head: msg::Response {
+                    status_code: StatusCode::OK,
+                    reason_phrase: "OK".to_owned(),
+                    headers,
+                },
+                body: Bytes::new(),
+            })
+            .await
+            .unwrap();
+    }
+
     /// Tests that a keepalive refused with 401 and a fresh challenge adopts it and is retried
     /// one second later with the new nonce, as cameras that rotate their digest nonce require.
     #[tokio::test(start_paused = true)]
@@ -4532,6 +4579,69 @@ mod tests {
             _ = server_side => {}
             o = session.next() => panic!("unexpected item: {o:#?}"),
         }
+    }
+
+    /// Tests that with `drop_refused_creds` a keepalive whose retry was refused is the last
+    /// request with credentials: the session goes on, and neither its keepalives nor its
+    /// `TEARDOWN` carry them, whatever challenge the server sends.
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_retry_refused_drops_creds() {
+        let opts = SessionOptions::default()
+            .drop_refused_creds(true)
+            .teardown_once(std::time::Duration::from_secs(1));
+        let (session, mut server) = playing_session_with_auth_and(opts).await;
+        let mut session = Box::pin(session);
+        let server_side = async {
+            // A refused nonce is not a refused password: the retry is accepted and the next
+            // keepalive carries credentials.
+            let (cseq, _) = next_keepalive(&mut server).await;
+            refuse_keepalive(&mut server, cseq, "nonce-1").await;
+            let (cseq, auth) = next_keepalive(&mut server).await;
+            assert!(auth.contains("nonce-1"), "{auth}");
+            accept_keepalive(&mut server, cseq).await;
+            let (cseq, auth) = next_keepalive(&mut server).await;
+            assert!(auth.contains("nonce-1"), "{auth}");
+            // The password was changed.
+            refuse_keepalive(&mut server, cseq, "nonce-2").await;
+            let (cseq, auth) = next_keepalive(&mut server).await;
+            assert!(auth.contains("nonce-2"), "{auth}");
+            refuse_keepalive(&mut server, cseq, "nonce-3").await;
+            for nonce in ["nonce-4", "nonce-5"] {
+                let refused_at = tokio::time::Instant::now();
+                let (cseq, auth) = next_keepalive(&mut server).await;
+                assert_eq!(auth, "");
+                assert_eq!(
+                    tokio::time::Instant::now() - refused_at,
+                    std::time::Duration::from_secs(30)
+                );
+                refuse_keepalive(&mut server, cseq, nonce).await;
+            }
+            next_keepalive(&mut server).await;
+        };
+        tokio::select! {
+            _ = server_side => {}
+            o = session.next() => panic!("unexpected item: {o:#?}"),
+        }
+        drop(session);
+        let teardown = async {
+            let msg = server.next().await.unwrap().unwrap();
+            let msg::Message::Request(req) = msg.msg else {
+                panic!("expected TEARDOWN, got {:#?}", msg.msg);
+            };
+            assert_eq!(req.method, msg::Method::TEARDOWN);
+            assert!(req.headers.get("Authorization").is_none());
+            refuse_keepalive(
+                &mut server,
+                req.headers.get("CSeq").unwrap().clone(),
+                "nonce-6",
+            )
+            .await;
+            // The connection closes without another try.
+            assert!(server.next().await.is_none_or(|r| r.is_err()));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), teardown)
+            .await
+            .unwrap();
     }
 
     /// Tests that a keepalive response with an unexpected `CSeq` is a fatal error.
