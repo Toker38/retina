@@ -3238,6 +3238,9 @@ impl Session<Playing> {
                             "Received RTSP request in Playing state. Responding unimplemented.\n{:#?}",
                             request
                         );
+
+                        // Poll the connection again: it registered no waker.
+                        continue;
                     }
                 },
                 Poll::Ready(Some(Err(e))) => {
@@ -5147,6 +5150,48 @@ mod tests {
         }
         let report = recv_data_while_polling(&mut session, &mut server, 1).await;
         receiver_report::tests::parse_report(&report, ssrc, 0, &cname);
+    }
+
+    /// Tests that a request from the server delays nothing which follows it,
+    /// whether that has already arrived or comes later.
+    #[tokio::test(start_paused = true)]
+    async fn request_while_playing() {
+        init_logging();
+        let (mut session, mut server) = play_tcp(SessionOptions::default()).await;
+        let request = || OwnedMessage::Request {
+            head: msg::Request {
+                method: msg::Method::OPTIONS,
+                request_uri: None,
+                headers: msg::Headers::default(),
+            },
+            body: Bytes::new(),
+        };
+        let data = |seq| OwnedMessage::Data {
+            channel_id: 0,
+            body: rtp_pkt(seq, 1_000),
+        };
+
+        // Both have arrived: a single poll returns the packet.
+        server.send(request()).await.unwrap();
+        server.send(data(0x41d4)).await.unwrap();
+        match futures::poll!(session.next()) {
+            Poll::Ready(Some(Ok(PacketItem::Rtp(_)))) => {}
+            o => panic!("unexpected poll result: {o:#?}"),
+        }
+
+        // The packet comes after the request was handled: it wakes the session.
+        // Poll the session from its own task, so only its own wakers wake it.
+        let start = tokio::time::Instant::now();
+        let session = tokio::spawn(async move {
+            let item = session.next().await;
+            assert!(matches!(item, Some(Ok(PacketItem::Rtp(_)))), "{item:#?}");
+            tokio::time::Instant::now()
+        });
+        server.send(request()).await.unwrap();
+        let delay = std::time::Duration::from_millis(5);
+        tokio::time::sleep(delay).await;
+        server.send(data(0x41d5)).await.unwrap();
+        assert_eq!(session.await.unwrap() - start, delay);
     }
 
     /// Without `SessionOptions::receiver_reports`, no RTCP is written.
