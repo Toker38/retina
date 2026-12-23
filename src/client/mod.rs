@@ -493,6 +493,7 @@ pub struct SessionOptions {
     max_frame_buffer: Option<usize>,
     max_frame_parts: Option<usize>,
     max_reads_per_poll: Option<std::num::NonZeroU32>,
+    max_read_size: Option<std::num::NonZeroUsize>,
     skip_unframed_rtcp: bool,
     receiver_reports: ReceiverReportPolicy,
     bind_addr: Option<std::net::IpAddr>,
@@ -802,8 +803,23 @@ impl SessionOptions {
     /// `Poll::Pending`. This is useful when one thread serves many sessions
     /// and a server may send faster than it can be processed. By default,
     /// only tokio's cooperative scheduling limits this.
+    ///
+    /// See also [`SessionOptions::max_read_size`].
     pub fn max_reads_per_poll(mut self, reads: std::num::NonZeroU32) -> Self {
         self.max_reads_per_poll = Some(reads);
+        self
+    }
+
+    /// Limits the bytes taken from the RTSP connection by each read.
+    ///
+    /// Everything a read brings is processed before the next, or before
+    /// letting other tasks run. By default a read fills the buffer, which
+    /// grows to hold the largest frame so far and never shrinks: a server
+    /// which sends a large frame and then many tiny messages can keep the
+    /// thread busy for as long as those take. With
+    /// [`SessionOptions::max_reads_per_poll`], this limits that.
+    pub fn max_read_size(mut self, bytes: std::num::NonZeroUsize) -> Self {
+        self.max_read_size = Some(bytes);
         self
     }
 
@@ -838,6 +854,7 @@ impl SessionOptions {
         conn.set_limits(
             self.max_frame_buffer.unwrap_or(usize::MAX),
             self.max_reads_per_poll.map_or(u32::MAX, |n| n.get()),
+            self.max_read_size.map_or(usize::MAX, |n| n.get()),
         );
         if self.skip_unframed_rtcp {
             conn.skip_unframed_rtcp();

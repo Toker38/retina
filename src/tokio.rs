@@ -124,6 +124,7 @@ pub(crate) struct Connection {
     /// See [`Connection::set_limits`].
     max_retained: usize,
     max_reads: u32,
+    max_read_size: usize,
 
     /// Reads made since `poll_next` last returned `Poll::Pending`.
     reads: u32,
@@ -261,6 +262,7 @@ impl Connection {
             read_buf: MarkBuf::new(DEFAULT_READ_CAPACITY),
             max_retained: usize::MAX,
             max_reads: u32::MAX,
+            max_read_size: usize::MAX,
             reads: 0,
             write_buf: BytesMut::new(),
             written: 0,
@@ -272,10 +274,13 @@ impl Connection {
     /// Limits what the peer can make this connection hold and do.
     ///
     /// Reading fails once `max_retained` bytes are buffered without being
-    /// released, and yields to other tasks after `max_reads` reads in a row.
-    pub(crate) fn set_limits(&mut self, max_retained: usize, max_reads: u32) {
+    /// released, and yields to other tasks after `max_reads` reads in a row,
+    /// each of at most `max_read_size` bytes (which must not be 0).
+    pub(crate) fn set_limits(&mut self, max_retained: usize, max_reads: u32, max_read_size: usize) {
+        debug_assert!(max_read_size > 0);
         self.max_retained = max_retained;
         self.max_reads = max_reads;
+        self.max_read_size = max_read_size;
     }
 
     /// See [`crate::rtsp::parse::Parser::set_skip_unframed_rtcp`].
@@ -558,6 +563,9 @@ impl Stream for Connection {
             // Need more data. Read from the stream into the ring buffer
             // using vectored I/O to fill both halves of the ring.
             let (first, second) = this.read_buf.spare_capacity(4096);
+            let first_len = first.len().min(this.max_read_size);
+            let second_len = second.len().min(this.max_read_size - first_len);
+            let (first, second) = (&mut first[..first_len], &mut second[..second_len]);
             let mut bufs = [
                 std::io::IoSliceMut::new(first),
                 std::io::IoSliceMut::new(second),
@@ -1047,7 +1055,6 @@ mod tests {
         assert_eq!(parser.stream_pos(), 4);
     }
 
-    /// A message truncated by EOF reports its own start, not where the final read began.
     /// Tests that `poll_next` yields after `max_reads` reads, having arranged
     /// to be polled again.
     #[tokio::test]
@@ -1064,7 +1071,7 @@ mod tests {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 554));
         let (client, mut server) = tokio::io::duplex(64);
         let mut conn = Connection::from_duplex(client, addr, addr, usize::MAX);
-        conn.set_limits(usize::MAX, 1);
+        conn.set_limits(usize::MAX, 1, usize::MAX);
         let wakes = std::sync::Arc::new(Wakes(AtomicUsize::new(0)));
         let waker = wakes.clone().into();
         let mut cx = Context::from_waker(&waker);
@@ -1086,6 +1093,46 @@ mod tests {
         ));
     }
 
+    /// Tests that a read takes at most `max_read_size` bytes, however many have
+    /// arrived and however large the buffer is, and that none are lost.
+    #[tokio::test]
+    async fn max_read_size() {
+        use futures::StreamExt as _;
+        use tokio::io::AsyncWriteExt as _;
+        const MAX_READ_SIZE: usize = 10;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 554));
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut conn = Connection::from_duplex(client, addr, addr, usize::MAX);
+        conn.set_limits(usize::MAX, 1, MAX_READ_SIZE);
+        // The spare capacity is in two pieces, the first smaller than a read.
+        let used = DEFAULT_READ_CAPACITY - 3;
+        conn.read_buf.spare_capacity(used);
+        conn.read_buf.advance_end(used);
+        conn.read_buf.advance_unparsed(used as u64);
+
+        // 20 messages of 5 bytes each.
+        let sent: Vec<u8> = (0..20).flat_map(|i| [b'$', 0, 0, 1, i]).collect();
+        server.write_all(&sent).await.unwrap();
+        let mut received = Vec::new();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for reads in 1..=11 {
+            // This ends with what a single read brought; the first one fills
+            // only the first piece, as the in-memory stream isn't vectored.
+            while let Poll::Ready(msg) = conn.poll_next_unpin(&mut cx) {
+                let msg = msg.unwrap().unwrap();
+                received.extend_from_slice(&conn.body_bytes(msg.body_pos, msg.body_len));
+            }
+            let max = reads * MAX_READ_SIZE / 5;
+            assert!(
+                received.len() <= max,
+                "{} after {reads} reads",
+                received.len()
+            );
+        }
+        assert_eq!(received, (0..20).collect::<Vec<u8>>());
+    }
+
+    /// A message truncated by EOF reports its own start, not where the final read began.
     #[test]
     fn truncated_message_pos_is_its_start() {
         let mut read_buf = MarkBuf::new(256);
