@@ -25,6 +25,9 @@ use crate::{
 
 use super::{CodecItem, FmtpParser, VideoFrame, VideoParameters};
 
+/// A `level_idc` that isn't any level's, so `h264_reader` knows no limits for it.
+const UNKNOWN_LEVEL_IDC: u8 = 0;
+
 /// Produce [`VideoParameters`] from SPS and PPS NAL units.
 ///
 /// It's sometimes useful to "fix" a server's parameters, e.g.:
@@ -1111,11 +1114,18 @@ impl InternalParameters {
 
         let mut sps_has_extra_trailing_data = false;
         let sps_hex = crate::hex::LimitedHex::new(sps_nal, 256);
-        let sps = h264_reader::nal::sps::SeqParameterSet::from_bits(TolerantBitReader {
-            inner: h264_reader::rbsp::BitReader::new(&*sps_rbsp),
+        // Some cameras' SPSs state a level that is too low for their pictures' size or number of
+        // reference frames. Decoders take the actual values and don't mind, but `h264_reader`
+        // refuses such an SPS, so have it read one of a level it knows no limits of. It still
+        // refuses a picture larger than any level allows.
+        let mut unleveled_sps_rbsp = sps_rbsp.to_vec();
+        unleveled_sps_rbsp[2] = UNKNOWN_LEVEL_IDC;
+        let mut sps = h264_reader::nal::sps::SeqParameterSet::from_bits(TolerantBitReader {
+            inner: h264_reader::rbsp::BitReader::new(&*unleveled_sps_rbsp),
             has_extra_trailing_data: &mut sps_has_extra_trailing_data,
         })
         .map_err(|e| format!("Bad SPS {sps_hex}: {e:?}"))?;
+        sps.level_idc = sps_rbsp[2];
         debug!("SPS {sps_hex}: {:#?}", sps);
         if sps_has_extra_trailing_data && !seen_extra_trailing_data {
             log::warn!(
@@ -2423,6 +2433,68 @@ mod tests {
         };
         assert!(frame.has_new_parameters);
         assert!(d.parameters().is_some());
+    }
+
+    /// Tests SPSs which state a level that is too low for what else they say.
+    #[test]
+    fn sps_with_low_level() {
+        init_logging();
+        for (sps, codec, dimensions) in [
+            // 1920x1080 at level 3.0.
+            (
+                &b"\x67\x42\xc0\x1e\xda\x01\xe0\x08\x9f\x97\x01\x10\x00\x00\x03\x00\x10\x00\x00\x03\x03\x20\xf1\x62\xea"[..],
+                "avc1.42C01E",
+                (1920, 1080),
+            ),
+            // 2560x1440 at level 4.0.
+            (
+                b"\x67\x42\xc0\x28\xda\x00\xa0\x02\xd6\xc0\x44\x00\x00\x03\x00\x04\x00\x00\x03\x00\xc8\x3c\x60\xca\x80",
+                "avc1.42C028",
+                (2560, 1440),
+            ),
+            // 1920x1080 at level 4.0, with a `max_dec_frame_buffering` of 16.
+            (
+                b"\x67\x42\xc0\x28\xa6\x11\x01\xe0\x08\x9f\x97\x01\x10\x00\x00\x03\x00\x10\x00\x00\x03\x03\x20\xf0\x80\x42\x11\x80",
+                "avc1.42C028",
+                (1920, 1080),
+            ),
+        ] {
+            let pps = b"\x68\xce\x0f\xc8";
+            let params =
+                super::parameters_from_sps_and_pps(sps, pps, super::super::h26x::Framing::AnnexB)
+                    .unwrap();
+            assert_eq!(params.pixel_dimensions(), dimensions);
+
+            // What's handed on is as the camera sent it.
+            assert_eq!(params.rfc6381_codec(), codec);
+            let mut expected = b"\x00\x00\x00\x01".to_vec();
+            expected.extend_from_slice(sps);
+            expected.extend_from_slice(b"\x00\x00\x00\x01");
+            expected.extend_from_slice(pps);
+            assert_eq!(params.extra_data(), &expected[..]);
+        }
+    }
+
+    /// Tests that an SPS is still refused when no level would do, whatever it states.
+    #[test]
+    fn bad_sps_at_any_level() {
+        init_logging();
+        for level_idc in [0, 30, 62] {
+            for mut sps in [
+                // 1920x40832, more than any level allows.
+                b"\x67\xf4\x00\x7e\x90\xd8\x98\x44\x07\x80\x02\x7e\x27\x01\x12\x00\x00\x03\x00\x10\x00\x00\x03\x03\x20\xf0\x80\x42\x11\x80".to_vec(),
+                // Cut off before its dimensions.
+                b"\x67\x42\xc0\x1e\xda\x01".to_vec(),
+            ] {
+                sps[3] = level_idc;
+                super::parameters_from_sps_and_pps(
+                    &sps,
+                    b"\x68\xce\x0f\xc8",
+                    super::super::h26x::Framing::AnnexB,
+                )
+                .unwrap_err();
+            }
+        }
     }
 
     #[test]
