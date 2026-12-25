@@ -496,6 +496,7 @@ pub struct SessionOptions {
     max_read_size: Option<std::num::NonZeroUsize>,
     skip_unframed_rtcp: bool,
     drop_refused_creds: bool,
+    allow_unanswered_keepalives: bool,
     receiver_reports: ReceiverReportPolicy,
     bind_addr: Option<std::net::IpAddr>,
     backchannel: bool,
@@ -850,6 +851,19 @@ impl SessionOptions {
     /// The session goes on for as long as the server lets it.
     pub fn drop_refused_creds(mut self, drop: bool) -> Self {
         self.drop_refused_creds = drop;
+        self
+    }
+
+    /// Lets a playing session go on when the server doesn't answer keepalives.
+    ///
+    /// By default, a keepalive which isn't answered by the time the next one is
+    /// due ends the session with an error, even as media arrives. Some cameras
+    /// never answer one while they play. When true, the next one is sent
+    /// anyway, and an answer that comes later than that is ignored; it's up to
+    /// the caller to notice a server that sends nothing at all. A keepalive
+    /// which can't be written in that time still ends the session.
+    pub fn allow_unanswered_keepalives(mut self, allow: bool) -> Self {
+        self.allow_unanswered_keepalives = allow;
         self
     }
 
@@ -1466,6 +1480,10 @@ struct SessionInner {
     /// The state of the keepalive request; only used in state `Playing`.
     keepalive_state: KeepaliveState,
 
+    /// The `CSeq` of the first keepalive which wasn't answered in time; see
+    /// [`SessionOptions::allow_unanswered_keepalives`].
+    unanswered_keepalive: Option<u32>,
+
     keepalive_timer: Option<Pin<Box<tokio::time::Sleep>>>,
 
     /// The state of RTCP receiver reports, iff they're enabled; only used in
@@ -1945,6 +1963,7 @@ impl Session<Described> {
                 describe_cseq: cseq,
                 describe_status,
                 keepalive_state: KeepaliveState::Idle,
+                unanswered_keepalive: None,
                 keepalive_timer: None,
                 reports: None,
                 flags: 0,
@@ -2654,6 +2673,12 @@ impl Session<Playing> {
                     ),
                 })
             }
+            KeepaliveState::Flushing { cseq, .. } | KeepaliveState::Waiting { cseq, .. }
+                if inner.options.allow_unanswered_keepalives =>
+            {
+                debug!("server didn't respond to keepalive {cseq} within {keepalive_interval:?}");
+                inner.unanswered_keepalive.get_or_insert(cseq);
+            }
             KeepaliveState::Flushing { cseq, .. } | KeepaliveState::Waiting { cseq, .. } => {
                 bail!(ErrorInt::RtspReadError {
                     conn_ctx: *conn.inner.ctx(),
@@ -2886,6 +2911,17 @@ impl Session<Playing> {
                 return Ok(());
             }
             _ => {}
+        }
+
+        if let Some(first) = *inner.unanswered_keepalive
+            && let Some(conn) = inner.conn.as_ref()
+            && parse::get_cseq(&response).is_some_and(|c| (first..conn.next_cseq).contains(&c))
+        {
+            debug!(
+                "ignoring late response to keepalive: {:?}",
+                response.status_code
+            );
+            return Ok(());
         }
 
         // The only response we expect in this state is to our keepalive request.
@@ -4642,6 +4678,37 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), teardown)
             .await
             .unwrap();
+    }
+
+    /// Tests that with `allow_unanswered_keepalives` a session whose keepalives aren't answered
+    /// goes on and keeps sending them, and that late answers are ignored.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_keepalives_allowed() {
+        let opts = SessionOptions::default().allow_unanswered_keepalives(true);
+        let (session, mut server) = playing_session_with_auth_and(opts).await;
+        tokio::pin!(session);
+        let server_fut = async {
+            let (first, _) = next_keepalive(&mut server).await;
+            let (second, _) = next_keepalive(&mut server).await;
+            let (third, _) = next_keepalive(&mut server).await;
+            for cseq in [first, second, third] {
+                accept_keepalive(&mut server, cseq).await;
+            }
+            next_keepalive(&mut server).await;
+        };
+        tokio::select! {
+            r = session.next() => panic!("the session ended: {r:?}"),
+            () = server_fut => {}
+        }
+    }
+
+    /// Tests that by default a keepalive that isn't answered ends the session.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_keepalive_ends_session() {
+        let (session, _server) = playing_session_with_auth().await;
+        tokio::pin!(session);
+        let e = session.next().await.unwrap().unwrap_err();
+        assert!(e.to_string().contains("failed to respond"), "{e}");
     }
 
     /// Tests that a keepalive response with an unexpected `CSeq` is a fatal error.
