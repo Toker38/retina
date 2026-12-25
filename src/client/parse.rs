@@ -618,13 +618,9 @@ pub(crate) fn parse_setup(response: &crate::rtsp::msg::Response) -> Result<Setup
                 let timeout_sec =
                     u32::from_str_radix(v, 10).map_err(|_| format!("Unparseable timeout {v}"))?;
 
-                if timeout_sec == 0 {
-                    // This would make Retina send keepalives at an absurd rate; reject.
-                    return Err(format!(
-                        "Invalid timeout=0 in Session header {:?}",
-                        session_str
-                    ));
-                }
+                // Zero would make Retina send keepalives at an absurd rate, and some cameras send
+                // it for no timeout; take it as if none were given.
+                let timeout_sec = if timeout_sec == 0 { 60 } else { timeout_sec };
                 SessionHeader {
                     id: parse_session_id(id, session_str)?,
                     timeout_sec,
@@ -1934,6 +1930,20 @@ mod tests {
                 timeout_sec: 60,
             }
         );
+    }
+
+    /// `timeout=0` is taken as if no timeout were given.
+    #[test]
+    fn setup_zero_timeout() {
+        init_logging();
+        let setup_response = response(
+            b"RTSP/1.0 200 OK\r\n\
+              CSeq: 2\r\n\
+              Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\
+              Session: 1;timeout=0\r\n\r\n",
+        );
+        let r = parse_setup(&setup_response.0).unwrap();
+        assert_eq!(r.session.timeout_sec, 60);
     }
 
     /// An empty session id can't be sent back as a header value; reject it.
